@@ -2077,7 +2077,12 @@ class nsZenWorkspaces {
 
   async #performWorkspaceChange(
     workspace,
-    { onInit = false, alwaysChange = false, whileScrolling = false } = {}
+    {
+      onInit = false,
+      alwaysChange = false,
+      whileScrolling = false,
+      wrapped = false,
+    } = {}
   ) {
     const previousWorkspace = this.getActiveWorkspace();
     alwaysChange = alwaysChange || onInit;
@@ -2130,6 +2135,7 @@ class nsZenWorkspaces {
     await this.#updateWorkspaceState(workspace, onInit, tabToSelect, {
       previousWorkspaceIndex,
       previousWorkspace,
+      wrapped,
     });
   }
 
@@ -2449,6 +2455,54 @@ class nsZenWorkspaces {
     };
   }
 
+  // How many spaces away `toIndex` is from `fromIndex`, going around the
+  // loop when `loops` is set and along the space bar otherwise.
+  #spaceDistance(fromIndex, toIndex, spaceLen, loops) {
+    let diff = toIndex - fromIndex;
+    if (!loops) {
+      return diff;
+    }
+    if (diff > Math.floor(spaceLen / 2)) {
+      diff -= spaceLen;
+    } else if (diff < -Math.floor(spaceLen / 2)) {
+      diff += spaceLen;
+    }
+    return diff;
+  }
+
+  // The strip rests laid out around the loop, so a space that is on the other
+  // side there starts sliding from its place in the space bar instead.
+  #startTransformAlongBar(
+    existingTransform,
+    fromIndex,
+    elementIndex,
+    spaceLen
+  ) {
+    const alongBar = elementIndex - fromIndex;
+    if (
+      alongBar === this.#spaceDistance(fromIndex, elementIndex, spaceLen, true)
+    ) {
+      return existingTransform;
+    }
+    return `translateX(${alongBar * 100}%)`;
+  }
+
+  // A long slide can paint its last frame after the timeout in #animateTabs,
+  // over the resting layout, so lay the strip out again once it ends.
+  #relayoutStripAfterLateFrames(animations) {
+    Promise.all(animations).then(
+      () => {
+        if (!this._animatingChange && !this._swipeManager?.isGestureActive) {
+          this._organizeWorkspaceStripLocations(
+            this.getActiveWorkspaceFromCache(),
+            true
+          );
+        }
+      },
+      () => {}
+    );
+  }
+
   /* eslint-disable complexity */
   async #animateTabs(
     newWorkspace,
@@ -2458,6 +2512,7 @@ class nsZenWorkspaces {
       previousWorkspaceIndex = null,
       previousWorkspace = null,
       onInit = false,
+      wrapped = false,
     } = {}
   ) {
     const suppressScrollbar = !!this._swipeManager?.isGestureActive;
@@ -2474,12 +2529,14 @@ class nsZenWorkspaces {
     const newWorkspaceIndex = workspaces.findIndex(
       w => w.uuid === newWorkspace.uuid
     );
-    let diff = newWorkspaceIndex - previousWorkspaceIndex;
-    if (diff > Math.floor(spaceLen / 2)) {
-      diff -= spaceLen;
-    } else if (diff < -Math.floor(spaceLen / 2)) {
-      diff += spaceLen;
-    }
+    // Only a switch that went past an end slides around the loop.
+    const loops = wrapped || !previousWorkspace;
+    const diff = this.#spaceDistance(
+      previousWorkspaceIndex,
+      newWorkspaceIndex,
+      spaceLen,
+      loops
+    );
     const isGoingLeft = diff < 0;
     const essentialsAnimData = [];
     if (shouldAnimate && this.shouldAnimateEssentials && previousWorkspace) {
@@ -2515,34 +2572,45 @@ class nsZenWorkspaces {
       const elementWorkspaceIndex = workspaces.findIndex(
         w => w.uuid === elementWorkspaceId
       );
-      let offset = elementWorkspaceIndex - newWorkspaceIndex;
-      if (offset > Math.floor(spaceLen / 2)) {
-        offset -= spaceLen;
-      } else if (offset < -Math.floor(spaceLen / 2)) {
-        offset += spaceLen;
-      }
+      let offset = this.#spaceDistance(
+        newWorkspaceIndex,
+        elementWorkspaceIndex,
+        spaceLen,
+        loops
+      );
       offset = offset * 100;
       const newTransform = `translateX(${offset}%)`;
       // Only animate the workspace that is coming in, to avoid having multiple workspaces
       // animating off-screen at the same time which can cause performance issues. With an off
       // set of 1 or -1, so we animate the current workspace and the next one.
       const totalDistance = Math.abs(diff);
-      const distanceToElement = isGoingLeft
-        ? (previousWorkspaceIndex - elementWorkspaceIndex + spaceLen) % spaceLen
-        : (elementWorkspaceIndex - previousWorkspaceIndex + spaceLen) %
-          spaceLen;
-      const willBeVisible = distanceToElement <= totalDistance;
+      let distanceToElement = isGoingLeft
+        ? previousWorkspaceIndex - elementWorkspaceIndex
+        : elementWorkspaceIndex - previousWorkspaceIndex;
+      if (loops) {
+        distanceToElement = (distanceToElement + spaceLen) % spaceLen;
+      }
+      const willBeVisible =
+        distanceToElement >= 0 && distanceToElement <= totalDistance;
       if (shouldAnimate) {
         if (!willBeVisible) {
           element.style.transform = newTransform;
         } else {
           const existingPaddingTop = element.style.paddingTop;
+          const startTransform = loops
+            ? existingTransform
+            : this.#startTransformAlongBar(
+                existingTransform,
+                previousWorkspaceIndex,
+                elementWorkspaceIndex,
+                spaceLen
+              );
           animations.push(
             gZenUIManager.motion.animate(
               element,
               {
-                transform: existingTransform
-                  ? [existingTransform, newTransform]
+                transform: startTransform
+                  ? [startTransform, newTransform]
                   : newTransform,
                 paddingTop: existingTransform
                   ? [existingPaddingTop, existingPaddingTop]
@@ -2633,6 +2701,7 @@ class nsZenWorkspaces {
     await Promise.race([Promise.all(animations), promiseTimeout]).catch(
       console.error
     );
+    this.#relayoutStripAfterLateFrames(animations);
     this.#currentSpaceSwitchContext.animations = [];
     this.#setAnimatingBackground(false);
     if (shouldAnimate) {
@@ -2829,7 +2898,7 @@ class nsZenWorkspaces {
     workspace,
     onInit,
     tabToSelect,
-    { previousWorkspaceIndex, previousWorkspace } = {}
+    { previousWorkspaceIndex, previousWorkspace, wrapped } = {}
   ) {
     // Recalculate new tab observers
     gBrowser.tabContainer.observe(
@@ -2854,6 +2923,7 @@ class nsZenWorkspaces {
         previousWorkspaceIndex,
         previousWorkspace,
         onInit,
+        wrapped,
       }
     );
     // A swipe that took over from this switch is dragging the strip now.
@@ -3429,7 +3499,10 @@ class nsZenWorkspaces {
     }
 
     let nextWorkspace = workspaces[targetIndex];
-    return await this.changeWorkspace(nextWorkspace, { whileScrolling });
+    return await this.changeWorkspace(nextWorkspace, {
+      whileScrolling,
+      wrapped: targetIndex !== workspaceIndex + offset,
+    });
   }
 
   #initializeWorkspaceTabContextMenus() {
